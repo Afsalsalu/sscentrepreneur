@@ -155,6 +155,10 @@ ul li {
     color: #18794e;
 }
 
+.camera-monitoring-status[data-state="ready"] {
+    color: #18794e;
+}
+
 .camera-monitoring-status[data-state="error"],
 .camera-monitoring-status[data-state="stopped"] {
     color: #b42318;
@@ -183,6 +187,40 @@ ul li {
     color: #6b7280;
     font-size: 0.72rem;
     line-height: 1.3;
+}
+
+.camera-diagnostics {
+    margin-top: 8px;
+    color: #374151;
+    font-size: 0.72rem;
+}
+
+.camera-diagnostics summary {
+    cursor: pointer;
+    font-weight: 700;
+}
+
+.camera-diagnostics dl {
+    display: grid;
+    gap: 3px;
+    margin: 7px 0 0;
+}
+
+.camera-diagnostics dl > div {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 8px;
+}
+
+.camera-diagnostics dt {
+    color: #6b7280;
+}
+
+.camera-diagnostics dd {
+    margin: 0;
+    color: #1f2937;
+    font-weight: 600;
+    text-align: right;
 }
 
 .camera-monitoring-warning-count {
@@ -235,6 +273,22 @@ ul li {
 .monitoring-setup-error p {
     margin-bottom: 8px;
     font-size: 0.9rem;
+}
+
+.monitoring-setup-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.monitoring-setup-actions button {
+    padding: 5px 8px;
+    font-size: 0.78rem;
+}
+
+.monitoring-setup-error:focus {
+    outline: 3px solid rgba(0, 122, 155, 0.35);
+    outline-offset: 2px;
 }
 
 .main-exam-shell.exam-monitoring-blocked .exam-area {

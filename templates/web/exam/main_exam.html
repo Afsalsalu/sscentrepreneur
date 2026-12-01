@@ -166,9 +166,25 @@
                 </button>
             </div>
             <video id="video-preview" width="320" height="240" autoplay muted playsinline hidden></video>
-            <div id="monitoring-setup-error" class="monitoring-setup-error" role="alert" hidden>
+            <details id="camera-diagnostics" class="camera-diagnostics">
+                <summary>Camera check</summary>
+                <dl>
+                    <div><dt>Selected camera</dt><dd id="camera-diagnostic-selected">No camera selected</dd></div>
+                    <div><dt>Permission</dt><dd id="camera-diagnostic-permission">unknown</dd></div>
+                    <div><dt>Stream</dt><dd id="camera-diagnostic-stream">failed</dd></div>
+                    <div><dt>Video resolution</dt><dd id="camera-diagnostic-resolution">Unavailable</dd></div>
+                    <div><dt>Frames analysed</dt><dd id="camera-diagnostic-frames">0</dd></div>
+                    <div><dt>MediaPipe</dt><dd id="camera-diagnostic-mediapipe">not started</dd></div>
+                    <div><dt>Browser</dt><dd id="camera-diagnostic-browser">other</dd></div>
+                    <div><dt>Error category</dt><dd id="camera-diagnostic-error">none</dd></div>
+                </dl>
+            </details>
+            <div id="monitoring-setup-error" class="monitoring-setup-error" role="alert" tabindex="-1" hidden>
                 <p id="monitoring-setup-error-message">Camera monitoring setup is required before starting the exam.</p>
-                <button id="retry-monitoring-btn" class="btn btn-danger" type="button">Retry camera monitoring</button>
+                <div class="monitoring-setup-actions">
+                    <button id="retry-monitoring-btn" class="btn btn-danger" type="button">Retry Camera</button>
+                    <button id="change-camera-btn" class="btn btn-secondary" type="button">Change Camera</button>
+                </div>
             </div>
         </section>
 

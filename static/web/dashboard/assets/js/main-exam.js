@@ -16,8 +16,35 @@ const MAX_WARNINGS = 3;
 const INFERENCE_INTERVAL_MS = 100;
 const MONITORING_READINESS_TIMEOUT_MS = 10000;
 const MAX_CONSECUTIVE_INFERENCE_FAILURES = 3;
-const MONITORING_BLOCKING_MESSAGE =
-    "Camera monitoring could not start. Select a working camera and retry before starting the exam.";
+const REQUIRED_READINESS_FRAMES = 3;
+const MONITORING_STATES = Object.freeze({
+    idle: "idle",
+    requestingPermission: "requesting-permission",
+    startingStream: "starting-stream",
+    loadingModel: "loading-model",
+    analysing: "analysing",
+    ready: "ready",
+    blocked: "blocked",
+    paused: "paused",
+});
+const MONITORING_MESSAGES = Object.freeze({
+    permissionDenied:
+        "Camera permission is blocked. Allow camera access in your browser settings, then select Retry Camera.",
+    noCamera: "No camera was found. Connect a camera and select Retry Camera.",
+    cameraBusy:
+        "This camera is currently unavailable or in use by another application. Close Zoom, Teams, Camera, or other apps using it, then retry.",
+    videoStreamNotStarting:
+        "The selected camera did not start sending video. Try another camera, reconnect the USB camera, or reload the page.",
+    noUsableFrames:
+        "The selected camera is connected but no usable video frames were received. Try a different USB port, lower camera resolution if available, or select another camera.",
+    modelLoadFailure:
+        "Exam monitoring could not load. Check your internet connection and reload the page. The exam cannot start until camera monitoring is ready.",
+    inferenceFailure:
+        "The selected camera video could not be analysed by exam monitoring. Try the laptop camera or another webcam, then retry.",
+    browserIncompatible:
+        "This browser does not support the required camera monitoring features. Use the latest Google Chrome or Microsoft Edge on a desktop/laptop.",
+    selectionRequired: "Select a camera for monitoring, then select Retry Camera.",
+});
 const WARNING_RULES = {
     noFace: {
         message: "Face not visible. Please sit in front of the camera.",
@@ -56,6 +83,7 @@ let mediaStream = null;
 let monitoringLoopId = null;
 let monitoringReady = false;
 let monitoringActive = false;
+let monitoringState = MONITORING_STATES.idle;
 let examStarted = false;
 let cleanupStarted = false;
 let submissionStarted = false;
@@ -78,6 +106,13 @@ let timerId = null;
 let timeRemaining = 3600;
 let monitoringPreparationInProgress = false;
 let deviceChangeQueued = false;
+let mediaPipeLoadPromise = null;
+let pendingGetUserMediaPromise = null;
+let cameraPermissionState = "unknown";
+let streamState = "failed";
+let framesAnalyzed = 0;
+let mediaPipeStatus = "not started";
+let lastErrorCategory = "none";
 const warningQueue = [];
 const warningCooldowns = new Map();
 const warningRecords = [];
@@ -96,6 +131,15 @@ const cameraSelectionHelp = document.getElementById("camera-selection-help");
 const setupError = document.getElementById("monitoring-setup-error");
 const setupErrorMessage = document.getElementById("monitoring-setup-error-message");
 const retryMonitoringButton = document.getElementById("retry-monitoring-btn");
+const changeCameraButton = document.getElementById("change-camera-btn");
+const cameraDiagnosticSelected = document.getElementById("camera-diagnostic-selected");
+const cameraDiagnosticPermission = document.getElementById("camera-diagnostic-permission");
+const cameraDiagnosticStream = document.getElementById("camera-diagnostic-stream");
+const cameraDiagnosticResolution = document.getElementById("camera-diagnostic-resolution");
+const cameraDiagnosticFrames = document.getElementById("camera-diagnostic-frames");
+const cameraDiagnosticMediaPipe = document.getElementById("camera-diagnostic-mediapipe");
+const cameraDiagnosticBrowser = document.getElementById("camera-diagnostic-browser");
+const cameraDiagnosticError = document.getElementById("camera-diagnostic-error");
 const warningModal = document.getElementById("monitoring-warning-modal");
 const warningTitle = document.getElementById("monitoring-warning-title");
 const warningMessage = document.getElementById("monitoring-warning-message");
@@ -192,10 +236,100 @@ function hideConnectionIssue() {
     }
 }
 
+function getBrowserCategory() {
+    const userAgent = navigator.userAgent || "";
+    if (/Edg\//i.test(userAgent)) return "Edge";
+    if (/Chrome\//i.test(userAgent) && !/Chromium\//i.test(userAgent)) return "Chrome";
+    if (/Firefox\//i.test(userAgent)) return "Firefox";
+    return "other";
+}
+
+function getSelectedCameraDisplayName() {
+    const selectedCamera = cameraDevices.find((device) => device.deviceId === selectedDeviceId);
+    if (!selectedCamera) return "No camera selected";
+    return readableCameraLabel(selectedCamera, cameraDevices.indexOf(selectedCamera));
+}
+
+function getReadableErrorCategory(category) {
+    const labels = {
+        permissionDenied: "Permission denied",
+        noCamera: "No camera available",
+        cameraBusy: "Camera busy or unavailable",
+        videoStreamNotStarting: "Video stream not starting",
+        noUsableFrames: "No usable video frames",
+        modelLoadFailure: "MediaPipe model load failure",
+        inferenceFailure: "MediaPipe inference failure",
+        browserIncompatible: "Browser incompatibility",
+        selectionRequired: "Camera selection required",
+        none: "None",
+    };
+    return labels[category] || category || "None";
+}
+
+function updateCameraDiagnostics() {
+    if (cameraDiagnosticSelected) {
+        cameraDiagnosticSelected.textContent = selectedDeviceId ? getSelectedCameraDisplayName() : "No camera selected";
+    }
+    if (cameraDiagnosticPermission) cameraDiagnosticPermission.textContent = cameraPermissionState;
+    if (cameraDiagnosticStream) cameraDiagnosticStream.textContent = streamState;
+    if (cameraDiagnosticResolution) {
+        cameraDiagnosticResolution.textContent = video?.videoWidth && video?.videoHeight
+            ? `${video.videoWidth} × ${video.videoHeight}`
+            : "Unavailable";
+    }
+    if (cameraDiagnosticFrames) cameraDiagnosticFrames.textContent = String(framesAnalyzed);
+    if (cameraDiagnosticMediaPipe) cameraDiagnosticMediaPipe.textContent = mediaPipeStatus;
+    if (cameraDiagnosticBrowser) cameraDiagnosticBrowser.textContent = getBrowserCategory();
+    if (cameraDiagnosticError) cameraDiagnosticError.textContent = getReadableErrorCategory(lastErrorCategory);
+}
+
+function setMonitoringState(nextState) {
+    if (!Object.values(MONITORING_STATES).includes(nextState)) return;
+    monitoringState = nextState;
+    updateCameraDiagnostics();
+}
+
+function createMonitoringError(category, cause = null) {
+    const message = MONITORING_MESSAGES[category] || MONITORING_MESSAGES.inferenceFailure;
+    const error = new Error(message);
+    error.monitoringCategory = category;
+    if (cause?.name) error.causeName = cause.name;
+    return error;
+}
+
+function classifyMonitoringError(error, stage = "inference") {
+    if (error?.monitoringCategory) return error.monitoringCategory;
+
+    const errorName = error?.name || "";
+    if (stage === "browser") return "browserIncompatible";
+    if (stage === "model-load") return "modelLoadFailure";
+    if (errorName === "NotAllowedError" || errorName === "SecurityError") {
+        return "permissionDenied";
+    }
+    if (errorName === "NotFoundError") return "noCamera";
+    if (errorName === "NotReadableError" || errorName === "AbortError") return "cameraBusy";
+    if (errorName === "OverconstrainedError") return "noCamera";
+    if (stage === "permission") return "permissionDenied";
+    if (stage === "enumeration") return "noCamera";
+    if (stage === "stream") return "videoStreamNotStarting";
+    if (stage === "frames") return "noUsableFrames";
+    if (stage === "selection") return "selectionRequired";
+    return "inferenceFailure";
+}
+
+function describeMonitoringError(error, stage) {
+    const category = classifyMonitoringError(error, stage);
+    return {
+        category,
+        message: MONITORING_MESSAGES[category] || MONITORING_MESSAGES.inferenceFailure,
+    };
+}
+
 function setStatus(message, state = "ready") {
     if (!statusElement) return;
     statusElement.textContent = message;
     statusElement.dataset.state = state;
+    updateCameraDiagnostics();
 }
 
 function setExamInteractionEnabled(enabled) {
@@ -234,22 +368,31 @@ function clearExamTimer() {
     }
 }
 
-function setMonitoringBlocked(message = MONITORING_BLOCKING_MESSAGE) {
+function setMonitoringBlocked(message = MONITORING_MESSAGES.inferenceFailure, category = "inferenceFailure") {
     monitoringReady = false;
     monitoringActive = false;
     monitoringBlocked = true;
+    streamState = "failed";
+    lastErrorCategory = category;
+    clearExamTimer();
+    setMonitoringState(examStarted ? MONITORING_STATES.paused : MONITORING_STATES.blocked);
     setExamInteractionEnabled(false);
-    showSetupError(message);
+    showSetupError(message, category);
 }
 
-function showSetupError(message) {
+function showSetupError(message, category = "inferenceFailure") {
+    lastErrorCategory = category;
     if (setupErrorMessage) setupErrorMessage.textContent = message;
-    if (setupError) setupError.hidden = false;
-    setStatus("Camera monitoring could not start", "error");
+    if (setupError) {
+        setupError.hidden = false;
+        window.setTimeout(() => setupError.focus({ preventScroll: true }), 0);
+    }
+    setStatus(examStarted ? "Exam paused: camera monitoring required" : "Camera monitoring blocked", "error");
     if (startButton) {
         startButton.disabled = true;
         if (!examStarted) startButton.textContent = "Camera monitoring required";
     }
+    updateCameraDiagnostics();
 }
 
 function hideSetupError() {
@@ -257,16 +400,17 @@ function hideSetupError() {
 }
 
 function stopCamera() {
-    const stream = mediaStream || video?.srcObject;
-    if (!stream) return;
-
-    stream.getTracks().forEach((track) => {
-        track.onended = null;
-        track.onmute = null;
-        track.stop();
+    const streams = new Set([mediaStream, video?.srcObject].filter(Boolean));
+    mediaStream = null;
+    streams.forEach((stream) => {
+        stream.getTracks().forEach((track) => {
+            track.onended = null;
+            track.onmute = null;
+            track.stop();
+        });
+        stream.oninactive = null;
     });
 
-    mediaStream = null;
     if (video) {
         video.pause();
         video.srcObject = null;
@@ -290,6 +434,7 @@ function cleanupCameraAndMonitoring() {
     stopMonitoringLoop();
     clearExamTimer();
     stopCamera();
+    setMonitoringState(MONITORING_STATES.idle);
     setStatus("Camera monitoring stopped", "stopped");
 }
 
@@ -522,12 +667,12 @@ function processFaceResult(result, now) {
     updateCondition("eyesClosed", eyesClosed, now);
 }
 
-function handleMonitoringFailure(message, showWarning = true) {
+function handleMonitoringFailure(message, category = "inferenceFailure") {
     if (cameraStoppedIncidentActive && monitoringBlocked) return;
     cameraStoppedIncidentActive = true;
     stopMonitoringLoop();
     stopCamera();
-    setMonitoringBlocked(message || MONITORING_BLOCKING_MESSAGE);
+    setMonitoringBlocked(message || MONITORING_MESSAGES.inferenceFailure, category);
 }
 
 function scheduleInference() {
@@ -540,7 +685,7 @@ function runInference(now) {
     if (!monitoringActive || !faceLandmarker || !video || cleanupStarted) return;
 
     if (!isVideoReadyForMonitoring(mediaStream)) {
-        handleMonitoringFailure(MONITORING_BLOCKING_MESSAGE);
+        handleMonitoringFailure(MONITORING_MESSAGES.videoStreamNotStarting, "videoStreamNotStarting");
         return;
     }
 
@@ -552,6 +697,8 @@ function runInference(now) {
         try {
             const result = faceLandmarker.detectForVideo(video, timestampMs);
             processFaceResult(result, now);
+            framesAnalyzed += 1;
+            updateCameraDiagnostics();
             consecutiveInferenceFailures = 0;
         } catch (error) {
             consecutiveInferenceFailures += 1;
@@ -559,7 +706,7 @@ function runInference(now) {
                 console.error("MediaPipe monitoring error after repeated inference failures", {
                     errorName: error?.name || "Error",
                 });
-                handleMonitoringFailure(MONITORING_BLOCKING_MESSAGE);
+                handleMonitoringFailure(MONITORING_MESSAGES.inferenceFailure, "inferenceFailure");
                 return;
             }
         }
@@ -571,13 +718,12 @@ function runInference(now) {
 function attachStreamFailureHandlers(stream, attemptId) {
     const handleStreamFailure = () => {
         if (!cleanupStarted && mediaStream === stream && monitoringAttemptId === attemptId) {
-            handleMonitoringFailure(MONITORING_BLOCKING_MESSAGE);
+            handleMonitoringFailure(MONITORING_MESSAGES.videoStreamNotStarting, "videoStreamNotStarting");
         }
     };
 
     stream.getTracks().forEach((track) => {
         track.onended = handleStreamFailure;
-        track.onmute = handleStreamFailure;
     });
 
     stream.addEventListener("inactive", handleStreamFailure);
@@ -585,33 +731,44 @@ function attachStreamFailureHandlers(stream, attemptId) {
 
 async function loadFaceLandmarker() {
     if (faceLandmarker) return;
+    if (mediaPipeLoadPromise) return mediaPipeLoadPromise;
     if (!config.mediapipePackageUrl || !config.mediapipeWasmUrl || !config.faceLandmarkerModelUrl) {
         throw new Error("MediaPipe monitoring configuration is missing.");
     }
 
-    const visionModule = await import(config.mediapipePackageUrl);
-    const { FaceLandmarker, FilesetResolver } = visionModule;
-    if (!FaceLandmarker || !FilesetResolver) {
-        throw new Error("The MediaPipe Tasks Vision package is unavailable.");
-    }
+    mediaPipeLoadPromise = (async () => {
+        const visionModule = await import(config.mediapipePackageUrl);
+        const { FaceLandmarker, FilesetResolver } = visionModule;
+        if (!FaceLandmarker || !FilesetResolver) {
+            throw new Error("The MediaPipe Tasks Vision package is unavailable.");
+        }
 
-    const vision = await FilesetResolver.forVisionTasks(config.mediapipeWasmUrl);
-    faceLandmarker = await FaceLandmarker.createFromOptions(vision, {
-        baseOptions: {
-            modelAssetPath: config.faceLandmarkerModelUrl,
-            delegate: "CPU",
-        },
-        runningMode: "VIDEO",
-        numFaces: 2,
-        minFaceDetectionConfidence: 0.5,
-        minFacePresenceConfidence: 0.5,
-        minTrackingConfidence: 0.5,
-        outputFaceBlendshapes: true,
-        outputFacialTransformationMatrixes: true,
-    });
+        const vision = await FilesetResolver.forVisionTasks(config.mediapipeWasmUrl);
+        faceLandmarker = await FaceLandmarker.createFromOptions(vision, {
+            baseOptions: {
+                modelAssetPath: config.faceLandmarkerModelUrl,
+                delegate: "CPU",
+            },
+            runningMode: "VIDEO",
+            numFaces: 2,
+            minFaceDetectionConfidence: 0.5,
+            minFacePresenceConfidence: 0.5,
+            minTrackingConfidence: 0.5,
+            outputFaceBlendshapes: true,
+            outputFacialTransformationMatrixes: true,
+        });
 
-    if (typeof faceLandmarker.detectForVideo !== "function") {
-        throw new Error("This MediaPipe build does not support VIDEO mode.");
+        if (typeof faceLandmarker.detectForVideo !== "function") {
+            throw new Error("This MediaPipe build does not support VIDEO mode.");
+        }
+    })();
+
+    try {
+        await mediaPipeLoadPromise;
+    } catch (error) {
+        mediaPipeLoadPromise = null;
+        faceLandmarker = null;
+        throw error;
     }
 }
 
@@ -626,11 +783,12 @@ function renderCameraChoices(forceSelection = false) {
     cameraDeviceTokens = new Map();
     cameraDeviceSelect.replaceChildren();
 
-    const showSelector = cameraDevices.length > 1 || forceSelection;
+    const showSelector = cameraDevices.length > 0 || forceSelection;
     cameraSelection.hidden = !showSelector;
     if (!showSelector) {
         cameraSelectionRequired = false;
         if (cameraDevices.length === 1) selectedDeviceId = cameraDevices[0].deviceId;
+        updateCameraDiagnostics();
         return;
     }
 
@@ -664,18 +822,19 @@ function renderCameraChoices(forceSelection = false) {
             ? "Select the camera that will be used for monitoring, then retry."
             : "This camera is used for the preview, monitoring, and identity verification image.";
     }
+    updateCameraDiagnostics();
 }
 
 async function enumerateCameras(forceSelection = false) {
     if (!navigator.mediaDevices?.enumerateDevices) {
-        throw new Error("This browser cannot enumerate cameras.");
+        throw createMonitoringError("browserIncompatible");
     }
 
     const devices = await navigator.mediaDevices.enumerateDevices();
     cameraDevices = devices.filter((device) => device.kind === "videoinput");
     if (cameraDevices.length === 0) {
         renderCameraChoices(forceSelection);
-        throw new Error("No video camera is available.");
+        throw createMonitoringError("noCamera");
     }
 
     renderCameraChoices(forceSelection);
@@ -684,115 +843,252 @@ async function enumerateCameras(forceSelection = false) {
 
 async function requestCameraPermission() {
     if (!navigator.mediaDevices?.getUserMedia) {
-        throw new Error("This browser does not support camera access.");
+        throw createMonitoringError("browserIncompatible");
     }
 
-    if (cameraPermissionGranted) return;
+    if (cameraPermissionGranted) {
+        cameraPermissionState = "granted";
+        updateCameraDiagnostics();
+        return;
+    }
 
     // This temporary permission probe is stopped before the selected-device
     // stream is created. It is only needed because labels are unavailable in
     // many browsers until camera permission has been granted.
-    const permissionStream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: "user" } },
-        audio: false,
-    });
-    permissionStream.getTracks().forEach((track) => track.stop());
-    cameraPermissionGranted = true;
+    setMonitoringState(MONITORING_STATES.requestingPermission);
+    cameraPermissionState = "requesting";
+    updateCameraDiagnostics();
+    try {
+        const permissionStream = await requestUserMedia({
+            video: { facingMode: { ideal: "user" } },
+            audio: false,
+        });
+        permissionStream.getTracks().forEach((track) => track.stop());
+        cameraPermissionGranted = true;
+        cameraPermissionState = "granted";
+        updateCameraDiagnostics();
+    } catch (error) {
+        cameraPermissionState = classifyMonitoringError(error, "permission") === "permissionDenied"
+            ? "denied"
+            : "unknown";
+        updateCameraDiagnostics();
+        throw error;
+    }
 }
 
-function withTimeout(promise, timeoutMs, message) {
-    let timeoutId = null;
-    const timeoutPromise = new Promise((resolve, reject) => {
-        timeoutId = window.setTimeout(() => reject(new Error(message)), timeoutMs);
-    });
-
-    return Promise.race([promise, timeoutPromise]).finally(() => {
-        if (timeoutId !== null) window.clearTimeout(timeoutId);
-    });
+function requestUserMedia(constraints) {
+    if (pendingGetUserMediaPromise) return pendingGetUserMediaPromise;
+    pendingGetUserMediaPromise = navigator.mediaDevices.getUserMedia(constraints)
+        .finally(() => {
+            pendingGetUserMediaPromise = null;
+        });
+    return pendingGetUserMediaPromise;
 }
 
-function waitForVideoFrame(stream, attemptId) {
+function waitForVideoMetadata(stream, attemptId) {
     return new Promise((resolve, reject) => {
         const deadline = Date.now() + MONITORING_READINESS_TIMEOUT_MS;
         let settled = false;
+        let intervalId = null;
         let timeoutId = null;
 
         const finish = (error) => {
             if (settled) return;
             settled = true;
+            if (intervalId !== null) window.clearInterval(intervalId);
             if (timeoutId !== null) window.clearTimeout(timeoutId);
+            video?.removeEventListener("loadedmetadata", check);
             if (error) reject(error);
             else resolve();
         };
 
         const check = () => {
             if (attemptId !== monitoringAttemptId || mediaStream !== stream) {
-                finish(new Error("The camera setup attempt was replaced."));
+                finish(createMonitoringError("stale"));
                 return;
             }
             if (!isStreamLive(stream)) {
-                finish(new Error("The selected camera stream is not live."));
+                finish(createMonitoringError("cameraBusy"));
                 return;
             }
             if (isVideoReadyForMonitoring(stream)) {
+                streamState = "ready";
+                updateCameraDiagnostics();
                 finish();
                 return;
             }
             if (Date.now() >= deadline) {
-                finish(new Error("The camera did not produce a video frame."));
+                finish(createMonitoringError("videoStreamNotStarting"));
                 return;
             }
             window.setTimeout(check, 50);
         };
 
+        video?.addEventListener("loadedmetadata", check);
+        intervalId = window.setInterval(check, 100);
         timeoutId = window.setTimeout(() => {
-            finish(new Error("The camera did not produce a video frame."));
+            finish(createMonitoringError("videoStreamNotStarting"));
         }, MONITORING_READINESS_TIMEOUT_MS);
         check();
     });
 }
 
+function waitForMediaPipeReadiness(stream, attemptId) {
+    return new Promise((resolve, reject) => {
+        const deadline = Date.now() + MONITORING_READINESS_TIMEOUT_MS;
+        let settled = false;
+        let timeoutId = null;
+        let frameRequestId = null;
+        let animationFrameId = null;
+        let successfulFrames = 0;
+        let inferenceFailures = 0;
+        let receivedVideoFrame = false;
+        let lastMediaTime = null;
+
+        const cancelScheduledFrame = () => {
+            if (frameRequestId !== null && typeof video?.cancelVideoFrameCallback === "function") {
+                video.cancelVideoFrameCallback(frameRequestId);
+            }
+            if (animationFrameId !== null) window.cancelAnimationFrame(animationFrameId);
+            frameRequestId = null;
+            animationFrameId = null;
+        };
+
+        const finish = (error) => {
+            if (settled) return;
+            settled = true;
+            cancelScheduledFrame();
+            if (timeoutId !== null) window.clearTimeout(timeoutId);
+            if (error) reject(error);
+            else resolve();
+        };
+
+        const scheduleNextFrame = () => {
+            if (settled) return;
+            if (typeof video?.requestVideoFrameCallback === "function") {
+                frameRequestId = video.requestVideoFrameCallback(analyseFrame);
+            } else {
+                animationFrameId = window.requestAnimationFrame((now) => analyseFrame(now, null));
+            }
+        };
+
+        const analyseFrame = (now, metadata) => {
+            frameRequestId = null;
+            animationFrameId = null;
+            if (settled) return;
+            if (attemptId !== monitoringAttemptId || mediaStream !== stream) {
+                finish(createMonitoringError("stale"));
+                return;
+            }
+            if (!isStreamLive(stream)) {
+                finish(createMonitoringError("cameraBusy"));
+                return;
+            }
+            if (!isVideoReadyForMonitoring(stream)) {
+                if (Date.now() >= deadline) finish(createMonitoringError("noUsableFrames"));
+                else scheduleNextFrame();
+                return;
+            }
+
+            receivedVideoFrame = true;
+            const mediaTime = Number(metadata?.mediaTime);
+            if (Number.isFinite(mediaTime) && mediaTime === lastMediaTime) {
+                scheduleNextFrame();
+                return;
+            }
+            if (Number.isFinite(mediaTime)) lastMediaTime = mediaTime;
+
+            const timestampMs = Math.max(
+                1,
+                Math.round(now || performance.now()),
+                lastVideoTimestamp + 1,
+            );
+            try {
+                const result = faceLandmarker.detectForVideo(video, timestampMs);
+                checkMediaPipeCapabilities(result);
+                lastVideoTimestamp = timestampMs;
+                successfulFrames += 1;
+                framesAnalyzed += 1;
+                inferenceFailures = 0;
+                updateCameraDiagnostics();
+                if (successfulFrames >= REQUIRED_READINESS_FRAMES) {
+                    finish();
+                    return;
+                }
+            } catch (error) {
+                inferenceFailures += 1;
+                if (inferenceFailures >= MAX_CONSECUTIVE_INFERENCE_FAILURES) {
+                    finish(createMonitoringError("inferenceFailure", error));
+                    return;
+                }
+            }
+
+            if (Date.now() >= deadline) {
+                finish(createMonitoringError(
+                    receivedVideoFrame ? "inferenceFailure" : "noUsableFrames",
+                ));
+                return;
+            }
+            scheduleNextFrame();
+        };
+
+        timeoutId = window.setTimeout(() => {
+            finish(createMonitoringError(receivedVideoFrame ? "inferenceFailure" : "noUsableFrames"));
+        }, MONITORING_READINESS_TIMEOUT_MS);
+        scheduleNextFrame();
+    });
+}
+
 async function startSelectedCamera(attemptId) {
     if (!selectedDeviceId || cameraSelectionRequired) {
-        throw new Error("A monitoring camera must be selected.");
+        throw createMonitoringError("selectionRequired");
     }
 
     stopCamera();
-    const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-            deviceId: { exact: selectedDeviceId },
-        },
+    streamState = "failed";
+    updateCameraDiagnostics();
+    const stream = await requestUserMedia({
+        video: { deviceId: { exact: selectedDeviceId } },
         audio: false,
+    }).catch((error) => {
+        throw error;
     });
 
     if (attemptId !== monitoringAttemptId) {
         stream.getTracks().forEach((track) => track.stop());
-        throw new Error("The camera setup attempt was replaced.");
+        throw createMonitoringError("stale");
+    }
+
+    if (!isStreamLive(stream)) {
+        stream.getTracks().forEach((track) => track.stop());
+        throw createMonitoringError("cameraBusy");
     }
 
     mediaStream = stream;
     attachStreamFailureHandlers(stream, attemptId);
     video.srcObject = stream;
     video.hidden = false;
-    await video.play();
-    await waitForVideoFrame(stream, attemptId);
+    try {
+        await video.play();
+    } catch (error) {
+        throw createMonitoringError("videoStreamNotStarting", error);
+    }
+    await waitForVideoMetadata(stream, attemptId);
     return stream;
 }
 
 async function verifySelectedStream(attemptId) {
     if (attemptId !== monitoringAttemptId || !isVideoReadyForMonitoring(mediaStream)) {
-        throw new Error("The selected camera is not ready for monitoring.");
+        throw createMonitoringError("noUsableFrames");
     }
-
-    const timestampMs = Math.max(1, Math.round(performance.now()));
-    const result = faceLandmarker.detectForVideo(video, timestampMs);
-    checkMediaPipeCapabilities(result);
-    lastVideoTimestamp = timestampMs;
+    setMonitoringState(MONITORING_STATES.analysing);
+    mediaPipeStatus = "analysing";
+    updateCameraDiagnostics();
+    await waitForMediaPipeReadiness(mediaStream, attemptId);
 }
 
 async function prepareMonitoring() {
     const attemptId = monitoringAttemptId + 1;
-    const readinessDeadline = Date.now() + MONITORING_READINESS_TIMEOUT_MS;
     monitoringAttemptId = attemptId;
     monitoringPreparationInProgress = true;
     cleanupStarted = false;
@@ -802,8 +1098,14 @@ async function prepareMonitoring() {
     capabilitiesChecked = false;
     cameraStoppedIncidentActive = false;
     consecutiveInferenceFailures = 0;
+    framesAnalyzed = 0;
+    lastVideoTimestamp = 0;
+    lastErrorCategory = "none";
+    streamState = "failed";
+    mediaPipeStatus = faceLandmarker ? "loaded" : "not started";
     stopMonitoringLoop();
     stopCamera();
+    if (examStarted) clearExamTimer();
     setExamInteractionEnabled(false);
     if (startButton && !examStarted) {
         startButton.disabled = true;
@@ -817,43 +1119,75 @@ async function prepareMonitoring() {
         condition.warned = false;
     });
 
+    let monitoringStage = "permission";
     try {
-        const remainingTimeout = () => Math.max(1, readinessDeadline - Date.now());
-        await withTimeout(requestCameraPermission(), remainingTimeout(), MONITORING_BLOCKING_MESSAGE);
-        await withTimeout(enumerateCameras(), remainingTimeout(), MONITORING_BLOCKING_MESSAGE);
+        monitoringStage = "permission";
+        await requestCameraPermission();
+        if (attemptId !== monitoringAttemptId) return;
+        monitoringStage = "enumeration";
+        await enumerateCameras();
+        if (attemptId !== monitoringAttemptId) return;
         if (cameraSelectionRequired || !selectedDeviceId) {
-            throw new Error("A monitoring camera must be selected.");
+            throw createMonitoringError("selectionRequired");
         }
 
+        monitoringStage = "model-load";
+        setMonitoringState(MONITORING_STATES.loadingModel);
+        mediaPipeStatus = "analysing";
+        updateCameraDiagnostics();
         setStatus("Loading monitoring engine...", "loading");
-        await withTimeout(loadFaceLandmarker(), remainingTimeout(), MONITORING_BLOCKING_MESSAGE);
+        await loadFaceLandmarker();
+        if (attemptId !== monitoringAttemptId) return;
+        mediaPipeStatus = "loaded";
+        updateCameraDiagnostics();
+
+        monitoringStage = "stream";
+        setMonitoringState(MONITORING_STATES.startingStream);
         setStatus("Checking camera...", "loading");
-        await withTimeout(startSelectedCamera(attemptId), remainingTimeout(), MONITORING_BLOCKING_MESSAGE);
-        await withTimeout(verifySelectedStream(attemptId), remainingTimeout(), MONITORING_BLOCKING_MESSAGE);
+        await startSelectedCamera(attemptId);
+        if (attemptId !== monitoringAttemptId) return;
+
+        monitoringStage = "frames";
+        await verifySelectedStream(attemptId);
 
         monitoringReady = true;
         monitoringBlocked = false;
         cameraStoppedIncidentActive = false;
+        streamState = "ready";
         if (examStarted) {
             monitoringActive = true;
             setExamInteractionEnabled(true);
             setStatus("Camera monitoring is active", "active");
+            setMonitoringState(MONITORING_STATES.analysing);
+            mediaPipeStatus = "analysing";
+            startTimer();
             monitoringLoopId = requestAnimationFrame(runInference);
         } else {
-            setStatus("Camera monitoring is ready", "ready");
+            setStatus("Camera monitoring ready", "ready");
+            setMonitoringState(MONITORING_STATES.ready);
+            mediaPipeStatus = "loaded";
             startButton.disabled = false;
             startButton.textContent = "Start Exam";
         }
+        lastErrorCategory = "none";
+        updateCameraDiagnostics();
         hideSetupError();
     } catch (error) {
         if (attemptId !== monitoringAttemptId) return;
+        const details = describeMonitoringError(error, monitoringStage);
         console.error("Camera monitoring setup error", { errorName: error?.name || "Error" });
         if (["NotAllowedError", "SecurityError", "NotFoundError", "OverconstrainedError"].includes(error?.name)) {
             cameraPermissionGranted = false;
         }
+        if (details.category === "permissionDenied") {
+            cameraPermissionGranted = false;
+            cameraPermissionState = "denied";
+        }
+        if (details.category === "modelLoadFailure") mediaPipeStatus = "failed";
+        if (details.category === "inferenceFailure") mediaPipeStatus = "failed";
         stopMonitoringLoop();
         stopCamera();
-        setMonitoringBlocked(MONITORING_BLOCKING_MESSAGE);
+        setMonitoringBlocked(details.message, details.category);
     } finally {
         if (attemptId === monitoringAttemptId) {
             monitoringPreparationInProgress = false;
@@ -887,10 +1221,10 @@ async function handleDeviceChange() {
             selectedDeviceId = null;
             renderCameraChoices(true);
             if (examStarted) {
-                handleMonitoringFailure(MONITORING_BLOCKING_MESSAGE);
+                handleMonitoringFailure(MONITORING_MESSAGES.noCamera, "noCamera");
             } else {
                 stopCamera();
-                setMonitoringBlocked(MONITORING_BLOCKING_MESSAGE);
+                setMonitoringBlocked(MONITORING_MESSAGES.noCamera, "noCamera");
             }
             return;
         }
@@ -899,11 +1233,12 @@ async function handleDeviceChange() {
             stopCamera();
             selectedDeviceId = null;
             renderCameraChoices(true);
-            setMonitoringBlocked(MONITORING_BLOCKING_MESSAGE);
+            setMonitoringBlocked(MONITORING_MESSAGES.selectionRequired, "selectionRequired");
         }
     } catch (error) {
         console.error("Camera device enumeration failed", { errorName: error?.name || "Error" });
-        handleMonitoringFailure(MONITORING_BLOCKING_MESSAGE);
+        const details = describeMonitoringError(error, "enumeration");
+        handleMonitoringFailure(details.message, details.category);
     }
 }
 
@@ -914,12 +1249,13 @@ function handleCameraSelectionChange() {
         cameraSelectionRequired = true;
         stopMonitoringLoop();
         stopCamera();
-        setMonitoringBlocked(MONITORING_BLOCKING_MESSAGE);
+        setMonitoringBlocked(MONITORING_MESSAGES.selectionRequired, "selectionRequired");
         return;
     }
 
     selectedDeviceId = nextDeviceId;
     cameraSelectionRequired = false;
+    lastErrorCategory = "none";
     prepareMonitoring();
 }
 
@@ -985,10 +1321,15 @@ async function verifyIdentityAndHandleFailure() {
 }
 
 function startExam() {
-    if (!monitoringReady || monitoringBlocked || !isVideoReadyForMonitoring(mediaStream)) {
+    if (
+        !monitoringReady
+        || monitoringBlocked
+        || monitoringState !== MONITORING_STATES.ready
+        || !isVideoReadyForMonitoring(mediaStream)
+    ) {
         stopMonitoringLoop();
         stopCamera();
-        setMonitoringBlocked(MONITORING_BLOCKING_MESSAGE);
+        setMonitoringBlocked(MONITORING_MESSAGES.inferenceFailure, "inferenceFailure");
         return;
     }
 
@@ -999,6 +1340,7 @@ function startExam() {
     setStatus("Camera monitoring active", "active");
     initialDiv.hidden = true;
     examSection.hidden = false;
+    setMonitoringState(MONITORING_STATES.analysing);
     monitoringLoopId = requestAnimationFrame(runInference);
     startTimer();
 
@@ -1082,6 +1424,11 @@ retryMonitoringButton.addEventListener("click", () => {
     prepareMonitoring();
 });
 
+changeCameraButton?.addEventListener("click", () => {
+    if (cameraSelection) cameraSelection.hidden = false;
+    cameraDeviceSelect?.focus({ preventScroll: true });
+});
+
 cameraDeviceSelect?.addEventListener("change", handleCameraSelectionChange);
 
 if (navigator.mediaDevices?.addEventListener) {
@@ -1100,5 +1447,6 @@ document.addEventListener("DOMContentLoaded", () => {
     initializeQuestionNavigation();
     initializeSubmission();
     setExamInteractionEnabled(false);
+    updateCameraDiagnostics();
     prepareMonitoring();
 });
